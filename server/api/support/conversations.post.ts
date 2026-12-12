@@ -2,6 +2,8 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 
 import type { Conversation } from '#shared/types';
 
+import { getAiPilotConfig, isWithinPilotSchedule } from '../../utils/ai-pilot/config';
+import { getBusinessFeatures } from '../../utils/config';
 import { db } from '../../utils/db';
 import { requireMember } from '../../utils/member-auth';
 import { rateLimit } from '../../utils/rate-limit';
@@ -28,6 +30,9 @@ export default defineEventHandler(async (event): Promise<Conversation> => {
       memberName: member.name,
       branchId: member.branchId,
       status: 'open',
+      aiMode: d.ai_mode === 'auto' ? 'auto' : 'human',
+      escalated: d.escalated === true,
+      escalationReason: d.escalation_reason ? String(d.escalation_reason) : null,
       createdAt: d.created_at?.toMillis?.() ?? Date.now(),
       lastMessageAt: d.last_message_at?.toMillis?.() ?? Date.now(),
       lastMessagePreview: String(d.last_message_preview ?? ''),
@@ -36,8 +41,17 @@ export default defineEventHandler(async (event): Promise<Conversation> => {
     };
   }
 
+  const [features, pilotCfg] = await Promise.all([
+    getBusinessFeatures(),
+    getAiPilotConfig(),
+  ]);
+  const autoPilotActive =
+    Boolean(features.ai_autopilot?.enabled) &&
+    pilotCfg.enabled &&
+    isWithinPilotSchedule(pilotCfg);
+
   // Crear nueva conversación — expires_at alimenta la TTL policy de
-  // Firestore (72h sin actividad → se borra sola, mensajes incluidos).
+  // Firestore (24h sin actividad → se borra sola, mensajes incluidos).
   const ref = db().collection('conversations').doc();
   const now = FieldValue.serverTimestamp();
   await ref.set({
@@ -45,6 +59,10 @@ export default defineEventHandler(async (event): Promise<Conversation> => {
     member_name: member.name,
     branch_id: member.branchId,
     status: 'open',
+    ai_mode: autoPilotActive ? 'auto' : 'human',
+    escalated: false,
+    escalation_reason: null,
+    ai_turns_count: 0,
     created_at: now,
     last_message_at: now,
     last_message_preview: '',
@@ -59,6 +77,9 @@ export default defineEventHandler(async (event): Promise<Conversation> => {
     memberName: member.name,
     branchId: member.branchId,
     status: 'open',
+    aiMode: autoPilotActive ? 'auto' : 'human',
+    escalated: false,
+    escalationReason: null,
     createdAt: Date.now(),
     lastMessageAt: Date.now(),
     lastMessagePreview: '',

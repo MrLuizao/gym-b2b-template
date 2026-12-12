@@ -4,8 +4,10 @@ import type {
   SupportIntent,
 } from '#shared/types';
 
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
-const GEMINI_TIMEOUT_MS = 4500;
+const GEMINI_MODELS = process.env.GEMINI_MODEL
+  ? [process.env.GEMINI_MODEL]
+  : ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.8-flash'];
+const GEMINI_TIMEOUT_MS = 9000;
 
 interface GeminiResponse {
   candidates?: Array<{
@@ -28,45 +30,53 @@ export async function generateWithGemini(
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+  const body: Record<string, unknown> = {
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: {
+      temperature: 0.45,
+      maxOutputTokens: 320,
+      ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+    },
+  };
 
-  try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const body: Record<string, unknown> = {
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.45,
-        maxOutputTokens: 320,
-        ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
-      },
+  if (systemInstruction) {
+    body.systemInstruction = {
+      parts: [{ text: systemInstruction }],
     };
-
-    if (systemInstruction) {
-      body.systemInstruction = {
-        parts: [{ text: systemInstruction }],
-      };
-    }
-
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-
-    if (!res.ok) {
-      return null;
-    }
-
-    const data = (await res.json()) as GeminiResponse;
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-    return text || null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
   }
+
+  for (const model of GEMINI_MODELS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        console.error(`[gemini] (${model}) HTTP ${res.status}:`, errText.slice(0, 220));
+        if (res.status === 503 || res.status === 429 || res.status === 404) continue;
+        return null;
+      }
+
+      const data = (await res.json()) as GeminiResponse;
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (text) return text;
+    } catch (err) {
+      console.error(`[gemini] (${model}) error:`, err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
 }
 
 export interface RetentionMessageContext {
@@ -440,48 +450,53 @@ export async function generateCoachChatWithGemini(
   const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user')?.text || '';
 
   if (apiKey && messages.length > 0) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7500);
+    const contents = messages.map((m) => ({
+      role: m.role === 'model' ? 'model' : 'user',
+      parts: [{ text: m.text }],
+    }));
 
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const contents = messages.map((m) => ({
-        role: m.role === 'model' ? 'model' : 'user',
-        parts: [{ text: m.text }],
-      }));
+    const body: Record<string, unknown> = {
+      contents,
+      generationConfig: {
+        temperature: 0.6,
+        maxOutputTokens: 550,
+      },
+    };
 
-      const body: Record<string, unknown> = {
-        contents,
-        generationConfig: {
-          temperature: 0.6,
-          maxOutputTokens: 550,
-        },
+    if (systemInstruction) {
+      body.systemInstruction = {
+        parts: [{ text: systemInstruction }],
       };
+    }
 
-      if (systemInstruction) {
-        body.systemInstruction = {
-          parts: [{ text: systemInstruction }],
-        };
-      }
+    for (const model of GEMINI_MODELS) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7500);
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
 
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-
-      if (res.ok) {
-        const data = (await res.json()) as GeminiResponse;
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-        if (text) {
-          return { reply: text, aiPowered: true };
+        if (res.ok) {
+          const data = (await res.json()) as GeminiResponse;
+          const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+          if (text) {
+            return { reply: text, aiPowered: true };
+          }
         }
+        if (res.status !== 503 && res.status !== 429 && res.status !== 404) break;
+      } catch {
+        // Fallback contextual
+      } finally {
+        clearTimeout(timer);
       }
-    } catch {
-      // Fallback contextual
-    } finally {
-      clearTimeout(timer);
     }
   }
 
